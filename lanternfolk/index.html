@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lanternfolk</title>
+<meta name="claude:search" content="Lanternfolk is an original real-time puzzle game where you guide a line of little walking lanterns to a gate by giving them abilities such as drilling, bridging, gliding, freezing water and planting bounce flowers. Nine levels, with pause and rewind, on a glowing night-time landscape.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#0b0e1d;color:#e8e9ff;font:15px/1.4 system-ui,sans-serif;display:flex;justify-content:center}
+  main{width:min(100%,1100px,calc((100vh - 210px)*1.778));min-width:min(100%,340px);padding:8px}
+  h1{font-size:20px;margin:0;color:#ffd58a;letter-spacing:.04em}
+  .row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin:6px 0}
+  button,select{font:inherit;color:#e8e9ff;background:#1b2040;border:1px solid #3b427a;border-radius:8px;padding:6px 10px;cursor:pointer}
+  button:disabled{opacity:.35;cursor:default}
+  button.on{background:#ffd58a;color:#20170a;border-color:#ffd58a}
+  #stage{position:relative}
+  canvas{display:block;width:100%;aspect-ratio:16/9;border-radius:10px;touch-action:manipulation;cursor:crosshair}
+  #skills{display:grid;grid-template-columns:repeat(auto-fit,minmax(92px,1fr));gap:6px}
+  #skills button{display:flex;flex-direction:column;align-items:center}
+  #skills b{font-size:18px}
+  #overlay{position:absolute;inset:0;display:none;place-content:center;justify-items:center;gap:10px;background:#0b0e1dd9;border-radius:10px;text-align:center;padding:12px}
+  #overlay h2{margin:0;color:#ffd58a}
+  #overlay p{margin:0;max-width:42ch}
+  #hint{min-height:2.8em;color:#aab0e8}
+</style>
+</head>
+<body>
+<main>
+  <div class="row"><h1>Lanternfolk</h1><select id="levels" aria-label="Level"></select><span id="status"></span></div>
+  <div id="stage"><canvas id="c" width="1280" height="720"></canvas><div id="overlay"></div></div>
+  <div class="row" id="skills"></div>
+  <div class="row">
+    <span><button id="pause">⏸ Pause (Space)</button> <button id="rewind">⏪ Rewind 5s (R)</button> <button id="fast">⏩ Fast (F)</button></span>
+    <span><button id="finish" hidden>✓ Finish level</button> <button id="restart">↻ Restart</button> <button id="sound">🔇 Sound off</button></span>
+  </div>
+  <div id="hint"></div>
+</main>
+
+<script id="sim">
+// Pure game rules: no DOM, so the level tests can run them in Node.
+const W = 320, H = 180, TPS = 18, SPAWN_EVERY = 54, SAFE_FALL = 48;
+const AIR = 0, SOIL = 1, STONE = 2, WATER = 3, ICE = 4;
+
+const SKILLS = {
+  drill:  { name: 'Drill',  icon: '⛏', help: 'Digs straight down through brown soil.' },
+  bore:   { name: 'Bore',   icon: '➡', help: 'Walks on, then tunnels through the next soil wall.' },
+  bridge: { name: 'Bridge', icon: '🪜', help: 'Lays 12 rising planks.' },
+  chime:  { name: 'Chime',  icon: '🔔', help: 'Stands and turns others back. Tap again to release.' },
+  glide:  { name: 'Glide',  icon: '🪁', help: 'Drifts forward and lands softly from any height. Lasts.' },
+  frost:  { name: 'Frost',  icon: '❄', help: 'Freezes the next pond it reaches.' },
+  bloom:  { name: 'Bloom',  icon: '🌸', help: 'Plants a flower that bounces walkers up and forward.' }
+};
+
+// terrain: [type, x, y, width, height]
+const LEVELS = [
+  { name: 'First Light', count: 8, need: 6, spawn: [40, 60], exit: [285, 122], skills: { drill: 3 },
+    hint: 'Pick Drill, then tap a lantern. Soil (brown) can be dug. Stone (blue-grey) cannot.',
+    terrain: [[SOIL,20,80,180,10],[STONE,16,40,4,50],[STONE,200,40,4,50],[STONE,0,122,320,58]] },
+  { name: 'Through the Hill', count: 8, need: 6, spawn: [40, 108], exit: [280, 130], skills: { bore: 2 },
+    hint: 'A Bore keeps walking until it meets a wall, then digs through it.',
+    terrain: [[STONE,0,130,320,50],[SOIL,150,70,40,60]] },
+  { name: 'Cold Crossing', count: 8, need: 6, spawn: [40, 108], exit: [285, 130], skills: { frost: 2 },
+    hint: 'Water snuffs out lanterns. Give Frost to the leader before it reaches the edge.',
+    terrain: [[STONE,0,130,140,50],[STONE,190,130,130,50],[WATER,140,133,50,47]] },
+  { name: 'Night Flight', count: 6, need: 5, spawn: [30, 44], exit: [285, 140], skills: { glide: 7 },
+    hint: 'That drop is deadly. Every lantern needs a Glide. Pause, or give it mid-air, if you need time.',
+    terrain: [[STONE,0,60,110,8],[STONE,0,140,320,40]] },
+  { name: 'Mind the Gap', count: 8, need: 6, spawn: [40, 98], exit: [285, 120], skills: { bridge: 2, chime: 2 },
+    hint: 'Bridge from the very edge. Use a Chime to hold the others back, then tap it to let it go.',
+    terrain: [[STONE,0,120,140,8],[STONE,165,120,155,8],[WATER,0,165,320,15]] },
+  { name: 'Bounce', count: 8, need: 6, spawn: [40, 118], exit: [285, 110], skills: { bloom: 2 },
+    hint: 'Plant a Bloom a short hop before the ledge. A flower works in both directions.',
+    terrain: [[STONE,0,140,320,40],[STONE,180,110,140,30]] },
+  { name: 'The Cellar', count: 10, need: 8, spawn: [40, 50], exit: [290, 112], skills: { drill: 2, bore: 2 },
+    hint: 'Down first, then across.',
+    terrain: [[SOIL,20,70,150,10],[STONE,16,36,4,44],[STONE,170,36,4,44],[STONE,0,112,320,68],[SOIL,200,80,30,32],[STONE,200,30,30,50]] },
+  { name: 'Far Shore', count: 10, need: 8, spawn: [30, 118], exit: [295, 110], skills: { frost: 2, bloom: 2 },
+    hint: 'Two problems, two tools. The order you meet them matters.',
+    terrain: [[STONE,0,140,110,40],[WATER,110,143,40,37],[STONE,150,140,170,40],[STONE,240,110,80,30]] },
+  { name: 'The Long Night', count: 10, need: 7, spawn: [24, 45], exit: [300, 70], skills: { drill: 2, frost: 2, bore: 2, bloom: 2 },
+    hint: 'Everything at once. Rewind is free, so experiment.',
+    terrain: [[SOIL,12,60,60,8],[STONE,8,28,4,40],[STONE,72,28,4,40],[STONE,0,100,110,80],[WATER,110,103,30,77],[STONE,140,100,180,80],
+              [SOIL,180,50,20,50],[STONE,180,14,20,36],[STONE,258,70,62,30]] }
+];
+
+function newGame(index) {
+  const L = LEVELS[index];
+  const grid = new Uint8Array(W * H);
+  for (const [t, x, y, w, h] of L.terrain)
+    for (let j = y; j < Math.min(H, y + h); j++) grid.fill(t, j * W + x, j * W + Math.min(W, x + w));
+  return { level: index, grid, agents: [], pads: [], stock: { ...L.skills }, tick: 0, spawned: 0, saved: 0, lost: 0, events: [], dirty: true };
+}
+
+const at = (g, x, y) => (x < 2 || x >= W - 2) ? STONE : (y < 0 || y >= H) ? AIR : g.grid[y * W + x];
+const solid = (g, x, y) => { const t = at(g, x, y); return t === SOIL || t === STONE || t === ICE; };
+function set(g, x, y, t) { if (x >= 2 && x < W - 2 && y >= 0 && y < H) { g.grid[y * W + x] = t; g.dirty = true; } }
+
+function assign(g, id, skill) {
+  const a = g.agents.find(a => a.id === id);
+  if (!a || !g.stock[skill]) return false;
+  const walking = a.state === 'walk';
+  if (skill === 'glide') { if (a.glide) return false; a.glide = true; }
+  else if (!walking) return false;
+  else if (skill === 'bore' || skill === 'frost') { if (a[skill]) return false; a[skill] = true; }
+  else if (skill === 'bloom') g.pads.push({ x: a.x, y: a.y, born: g.tick });
+  else if (skill === 'drill') { if (!solid(g, a.x, a.y)) return false; a.state = 'drill'; a.t = 0; }
+  else if (skill === 'bridge') { a.state = 'bridge'; a.t = 0; a.steps = 0; }
+  else if (skill === 'chime') a.state = 'chime';
+  else return false;
+  g.stock[skill]--;
+  g.events.push(['skill', a.x, a.y]);
+  return true;
+}
+
+function release(g, id) {
+  const a = g.agents.find(a => a.id === id && a.state === 'chime');
+  if (a) a.state = 'walk';
+  return !!a;
+}
+
+function startFall(a) { a.state = 'fall'; a.fallen = 0; }
+function die(g, a) { a.dead = true; g.lost++; g.events.push(['lost', a.x, a.y]); }
+
+function walk(g, a) {
+  if (!solid(g, a.x, a.y)) return startFall(a);
+  const nx = a.x + a.dir;
+  if (a.frost) {
+    for (let d = 1; d <= 10; d++) {
+      const t = at(g, nx, a.y + d - 1);
+      if (t === WATER) {
+        const wy = a.y + d - 1;
+        for (let x = nx; at(g, x, wy) === WATER; x += a.dir) { set(g, x, wy, ICE); set(g, x, wy + 1, ICE); }
+        a.frost = false; g.events.push(['frost', nx, wy]); break;
+      }
+      if (t !== AIR) break;
+    }
+  }
+  if (solid(g, nx, a.y - 1)) {
+    let up = 1;
+    while (up <= 4 && solid(g, nx, a.y - 1 - up)) up++;
+    if (up <= 4) { a.x = nx; a.y -= up; return; }
+    if (a.bore) {
+      let soil = true;
+      for (let y = a.y - 9; y < a.y; y++) if (at(g, nx, y) === STONE || at(g, nx, y) === ICE) soil = false;
+      if (soil) { a.state = 'bore'; a.bore = false; a.t = 0; return; }
+    }
+    a.dir = -a.dir; return;
+  }
+  a.x = nx;
+  if (!solid(g, a.x, a.y))
+    for (let d = 1; d <= 3; d++) if (solid(g, a.x, a.y + d)) { a.y += d; break; }
+}
+
+const ACT = {
+  walk,
+  fall(g, a) {
+    const gliding = a.glide && a.fallen >= 8;
+    if (gliding && !solid(g, a.x + a.dir, a.y - 1)) a.x += a.dir;
+    for (let i = 0; i < (gliding ? 1 : 2); i++) {
+      if (solid(g, a.x, a.y)) {
+        if (a.fallen > SAFE_FALL && !a.glide) return die(g, a);
+        a.state = 'walk'; return;
+      }
+      a.y++; a.fallen++;
+      if (at(g, a.x, a.y - 1) === WATER) return die(g, a);
+    }
+  },
+  jump(g, a) {
+    a.vy = Math.min(a.vy + 0.4, 3);
+    const nx = a.fx + a.vx;
+    if (!solid(g, Math.round(nx), a.y - 1)) { a.fx = nx; a.x = Math.round(nx); } else a.vx = 0;
+    const target = Math.round(a.fy + a.vy);
+    a.fy += a.vy;
+    while (a.y !== target) {
+      if (a.vy < 0) { if (solid(g, a.x, a.y - 8)) { a.vy = 0; a.fy = a.y; break; } a.y--; }
+      else {
+        if (solid(g, a.x, a.y)) { if (a.fallen > SAFE_FALL && !a.glide) return die(g, a); a.state = 'walk'; return; }
+        a.y++; a.fallen++;
+        if (at(g, a.x, a.y - 1) === WATER) return die(g, a);
+      }
+    }
+    if (a.vy >= 0 && solid(g, a.x, a.y)) a.state = 'walk';
+  },
+  chime(g, a) { if (!solid(g, a.x, a.y)) startFall(a); },
+  drill(g, a) {
+    if (++a.t % 3) return;
+    let dug = false;
+    for (let x = a.x - 4; x <= a.x + 4; x++) if (at(g, x, a.y) === SOIL) { set(g, x, a.y, AIR); dug = true; }
+    if (dug) { a.y++; g.events.push(['dig', a.x, a.y]); }
+    if (!solid(g, a.x, a.y)) startFall(a); else if (!dug) a.state = 'walk';
+  },
+  bore(g, a) {
+    if (++a.t % 2) return;
+    if (!solid(g, a.x, a.y)) return startFall(a);
+    let soil = false, hard = false;
+    for (let d = 1; d <= 4; d++) for (let y = a.y - 9; y < a.y; y++) {
+      const t = at(g, a.x + d * a.dir, y);
+      if (t === SOIL) soil = true; else if (t === STONE || t === ICE) hard = true;
+    }
+    if (hard) { a.state = 'walk'; a.dir = -a.dir; return; }
+    if (!soil) { a.state = 'walk'; return; }
+    for (let d = 1; d <= 4; d++) for (let y = a.y - 9; y < a.y; y++) set(g, a.x + d * a.dir, y, AIR);
+    a.x += a.dir; g.events.push(['dig', a.x + 3 * a.dir, a.y - 4]);
+  },
+  bridge(g, a) {
+    if (++a.t % 6) return;
+    if (!solid(g, a.x, a.y)) return startFall(a);
+    if (solid(g, a.x + 4 * a.dir, a.y - 2) || solid(g, a.x, a.y - 10)) { a.state = 'walk'; return; }
+    for (let d = 0; d < 6; d++) if (!solid(g, a.x + d * a.dir, a.y - 1)) set(g, a.x + d * a.dir, a.y - 1, SOIL);
+    a.x += 3 * a.dir; a.y--; g.events.push(['plank', a.x, a.y]);
+    if (++a.steps >= 12) a.state = 'walk';
+  }
+};
+
+function step(g) {
+  const L = LEVELS[g.level];
+  if (g.spawned < L.count && g.tick % SPAWN_EVERY === 0) {
+    g.agents.push({ id: g.spawned++, x: L.spawn[0], y: L.spawn[1], dir: 1, state: 'fall', fallen: 0, t: 0 });
+  }
+  g.tick++;
+  for (const a of g.agents) {
+    ACT[a.state](g, a);
+    if (a.dead) continue;
+    if (a.y >= H + 8 || (a.state === 'walk' && at(g, a.x, a.y - 1) === WATER)) { die(g, a); continue; }
+    if (a.state === 'walk' || a.state === 'fall') {
+      if (Math.abs(a.x - L.exit[0]) <= 3 && Math.abs(a.y - L.exit[1]) <= 6) {
+        a.dead = true; g.saved++; g.events.push(['saved', a.x, a.y]); continue;
+      }
+    }
+    if (a.state !== 'walk') continue;
+    for (const c of g.agents)
+      if (c !== a && c.state === 'chime' && Math.abs(c.y - a.y) < 6 && Math.abs(c.x - a.x) <= 4 && (c.x - a.x) * a.dir > 0) a.dir = -a.dir;
+    const pad = g.pads.find(p => g.tick - p.born > 4 && Math.abs(p.x - a.x) <= 1 && Math.abs(p.y - a.y) <= 2);
+    if (pad) {
+      Object.assign(a, { state: 'jump', fx: a.x, fy: a.y, vx: 1.5 * a.dir, vy: -5.6, fallen: 0 });
+      g.events.push(['bloom', pad.x, pad.y]);
+    }
+  }
+  g.agents = g.agents.filter(a => !a.dead);
+}
+
+const isOver = g => g.spawned >= LEVELS[g.level].count && g.agents.length === 0;
+
+function snapshot(g) {
+  return { ...g, grid: g.grid.slice(), agents: g.agents.map(a => ({ ...a })), pads: g.pads.map(p => ({ ...p })), stock: { ...g.stock }, events: [], dirty: true };
+}
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('c'), ctx = canvas.getContext('2d');
+const land = document.createElement('canvas'); land.width = W; land.height = H;
+const lctx = land.getContext('2d');
+const store = { get() { try { return JSON.parse(localStorage.getItem('lanternfolk')) || {}; } catch { return {}; } },
+                set(v) { try { localStorage.setItem('lanternfolk', JSON.stringify(v)); } catch {} } };
+let best = store.get();
+let game, history, skill = null, paused = false, fast = false, sparks = [], hover = null, done = false;
+
+const stars = Array.from({ length: 80 }, (_, i) => [(i * 137.5) % W, (i * 71.3) % 130, (i % 7) / 7]);
+
+function load(i) {
+  game = newGame(i); history = [snapshot(game)]; sparks = []; done = false; paused = false;
+  skill = Object.keys(game.stock)[0];
+  $('overlay').style.display = 'none';
+  $('levels').value = i;
+  buildSkills(); hud();
+}
+
+function fillLevels() {
+  const sel = $('levels'), cur = sel.value;
+  sel.innerHTML = LEVELS.map((L, i) => `<option value="${i}">${i + 1}. ${L.name}${best[i] ? ' ' + '★'.repeat(best[i]) : ''}</option>`).join('');
+  sel.value = cur || 0;
+}
+
+function buildSkills() {
+  $('skills').innerHTML = '';
+  Object.keys(LEVELS[game.level].skills).forEach((k, n) => {
+    const b = document.createElement('button');
+    b.dataset.skill = k; b.title = SKILLS[k].help;
+    b.innerHTML = `<span>${SKILLS[k].icon} ${SKILLS[k].name} <small>(${n + 1})</small></span><b></b>`;
+    b.onclick = () => { skill = k; hud(); };
+    $('skills').appendChild(b);
+  });
+}
+
+function hud() {
+  const L = LEVELS[game.level];
+  $('status').textContent = `Home ${game.saved}/${L.need} needed · Out ${game.spawned}/${L.count} · Lost ${game.lost}`;
+  for (const b of $('skills').children) {
+    b.querySelector('b').textContent = game.stock[b.dataset.skill];
+    b.className = b.dataset.skill === skill ? 'on' : '';
+  }
+  $('pause').className = paused ? 'on' : '';
+  $('fast').className = fast ? 'on' : '';
+  $('finish').hidden = done || game.saved < L.need;
+  $('hint').textContent = `${L.hint}  ${skill ? SKILLS[skill].name + ': ' + SKILLS[skill].help : ''}`;
+}
+
+function finish() {
+  done = true;
+  const L = LEVELS[game.level], won = game.saved >= L.need;
+  const n = !won ? 0 : game.saved === L.count ? 3 : game.saved > L.need ? 2 : 1;
+  if (n > (best[game.level] || 0)) { best[game.level] = n; store.set(best); fillLevels(); $('levels').value = game.level; }
+  const last = game.level === LEVELS.length - 1;
+  const o = $('overlay');
+  o.style.display = 'grid';
+  o.innerHTML = `<h2>${won ? '★'.repeat(n) + ' Safe home' : 'The night wins this round'}</h2>
+    <p>${game.saved} of ${L.count} reached the gate (${L.need} needed).${won && last ? ' That was the last level.' : ''}</p>
+    <div>${won && !last ? '<button id="next" class="on">Next level</button> ' : ''}<button id="again">Play again</button>
+    ${won ? '' : ' <button id="back">Rewind 5s</button>'}</div>`;
+  if ($('next')) $('next').onclick = () => load(game.level + 1);
+  $('again').onclick = () => load(game.level);
+  if ($('back')) $('back').onclick = rewind;
+  hud();
+}
+
+function rewind() {
+  const target = Math.max(0, game.tick - 5 * TPS);
+  while (history.length > 1 && history[history.length - 1].tick > target) history.pop();
+  game = snapshot(history[history.length - 1]);
+  done = false; sparks = []; $('overlay').style.display = 'none'; hud();
+}
+
+function advance() {
+  step(game);
+  for (const [kind, x, y] of game.events.splice(0)) {
+    const color = { lost: '#ff6b7a', saved: '#ffe9a8', dig: '#b98a5e', frost: '#aee9ff', bloom: '#ff9ed2', plank: '#e0b070', skill: '#fff' }[kind];
+    for (let i = 0; i < (kind === 'dig' ? 1 : 9); i++)
+      sparks.push({ x, y: y - 3, vx: Math.random() * 1.6 - .8, vy: -Math.random() * 1.4, life: 20 + Math.random() * 15, color });
+    if (kind !== 'dig') chirp(kind);
+  }
+  if (game.tick % TPS === 0) { history.push(snapshot(game)); if (history.length > 600) history.splice(1, 1); }
+  hud();
+  if (!done && isOver(game)) finish();
+}
+
+function paintLand() {
+  const img = lctx.createImageData(W, H), d = img.data;
+  const base = { [SOIL]: [134, 90, 62], [STONE]: [78, 88, 132], [WATER]: [36, 92, 170], [ICE]: [176, 228, 248] };
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const t = game.grid[y * W + x];
+    if (!t) continue;
+    let [r, g, b] = base[t];
+    const n = ((x * 7 + y * 13) % 11) - 5;
+    const top = y > 0 && !game.grid[(y - 1) * W + x];
+    if (top && t === SOIL) [r, g, b] = [126, 196, 118];
+    if (top && t === STONE) [r, g, b] = [150, 164, 214];
+    const i = (y * W + x) * 4;
+    d[i] = r + n; d[i + 1] = g + n; d[i + 2] = b + n; d[i + 3] = t === WATER ? 215 : 255;
+  }
+  lctx.putImageData(img, 0, 0); game.dirty = false;
+}
+
+function glow(x, y, r, color) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color); g.addColorStop(1, 'transparent');
+  ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+}
+function dot(x, y, r, color) { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); }
+
+function drawFolk(a, time) {
+  const bob = a.state === 'walk' ? Math.abs(Math.sin((a.x + a.id) * .9)) : 0;
+  const x = a.x + .5, y = a.y - bob;
+  glow(x, y - 4, 11, 'rgba(255,190,90,.35)');
+  ctx.strokeStyle = '#2b2138'; ctx.lineWidth = .8;
+  ctx.beginPath(); ctx.moveTo(x - 1.2, y - 2); ctx.lineTo(x - 1.6, y); ctx.moveTo(x + 1.2, y - 2); ctx.lineTo(x + 1.6, y); ctx.stroke();
+  ctx.fillStyle = a.state === 'chime' ? '#8fe8ff' : '#ffc861';
+  ctx.beginPath(); ctx.ellipse(x, y - 4.2, 2.6, 3, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#4a3359'; ctx.fillRect(x - 2.2, y - 7.8, 4.4, 1.3); ctx.fillRect(x - .5, y - 9, 1, 1.4);
+  dot(x + a.dir * .9 - .7, y - 4.6, .45, '#2b2138'); dot(x + a.dir * .9 + .7, y - 4.6, .45, '#2b2138');
+  if (a.bore) dot(x, y - 11, 1.1, '#e0b070');
+  if (a.frost) dot(x + (a.bore ? 3 : 0), y - 11, 1.1, '#aee9ff');
+  if (a.glide) {
+    ctx.fillStyle = '#ff8fb1';
+    if (a.state === 'fall') { ctx.beginPath(); ctx.moveTo(x, y - 16); ctx.lineTo(x + 6, y - 11); ctx.lineTo(x, y - 9); ctx.lineTo(x - 6, y - 11); ctx.fill(); }
+    else dot(x - a.dir * 3, y - 4, 1, '#ff8fb1');
+  }
+}
+
+function draw(time) {
+  const L = LEVELS[game.level];
+  ctx.setTransform(4, 0, 0, 4, 0, 0);
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#10132e'); sky.addColorStop(1, '#2c2350');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  for (const [x, y, p] of stars) { ctx.globalAlpha = .3 + .5 * Math.abs(Math.sin(time / 900 + p * 9)); dot(x, y, .5, '#fff'); }
+  ctx.globalAlpha = 1;
+  glow(272, 30, 34, 'rgba(210,220,255,.25)'); dot(272, 30, 11, '#e6e9ff'); dot(277, 27, 9, '#161a3a');
+  if (game.dirty) paintLand();
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(land, 0, 0);
+
+  const [ex, ey] = L.exit;
+  glow(ex, ey - 9, 24, 'rgba(255,220,130,.5)');
+  ctx.fillStyle = '#ffe9a8'; ctx.beginPath(); ctx.arc(ex, ey - 9, 6, Math.PI, 0); ctx.lineTo(ex + 6, ey); ctx.lineTo(ex - 6, ey); ctx.fill();
+  ctx.strokeStyle = '#8a5a9e'; ctx.lineWidth = 2; ctx.stroke();
+
+  const [sx, sy] = L.spawn;
+  ctx.fillStyle = '#8a5a9e'; ctx.beginPath(); ctx.ellipse(sx, sy - 12, 9, 4, 0, 0, 7); ctx.fill(); dot(sx, sy - 10, 2.5, '#1a1230');
+
+  for (const p of game.pads) {
+    ctx.fillStyle = '#7ec676'; ctx.fillRect(p.x - .5, p.y - 2, 1, 2);
+    for (let i = -2; i <= 2; i++) dot(p.x + i * 1.7, p.y - 2 - (2 - Math.abs(i)) * .7, 1.3, '#ff9ed2');
+    dot(p.x, p.y - 3, 1, '#ffe9a8');
+  }
+  for (const a of game.agents) drawFolk(a, time);
+  if (hover) {
+    const a = pick(hover.x, hover.y);
+    if (a) { ctx.strokeStyle = '#fff'; ctx.lineWidth = .6; ctx.strokeRect(a.x - 5, a.y - 11, 11, 13); }
+  }
+  for (const s of sparks) { ctx.globalAlpha = Math.min(1, s.life / 15); ctx.fillStyle = s.color; ctx.fillRect(s.x, s.y, 1.4, 1.4); }
+  ctx.globalAlpha = 1;
+  if (paused) { ctx.fillStyle = '#ffd58a'; ctx.font = 'bold 8px system-ui'; ctx.fillText('PAUSED · you can still give abilities', 8, 12); }
+}
+
+// Nearest lantern that can take the selected ability (or a chime to release).
+function pick(x, y) {
+  let found = null, bestD = 14;
+  for (const a of game.agents) {
+    const d = Math.hypot(a.x - x, a.y - 4 - y);
+    const ok = a.state === 'chime' || (skill === 'glide' ? !a.glide : a.state === 'walk' && !a[skill]);
+    if (d < bestD && ok) { found = a; bestD = d; }
+  }
+  return found;
+}
+const pos = e => { const r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height }; };
+canvas.onpointermove = e => hover = pos(e);
+canvas.onpointerleave = () => hover = null;
+canvas.onpointerdown = e => {
+  const p = pos(e), a = pick(p.x, p.y);
+  if (!a || done) return;
+  const changed = a.state === 'chime' ? release(game, a.id) : assign(game, a.id, skill);
+  if (changed) {
+    // keep this moment so a rewind lands on a consistent state
+    history = history.filter(h => h.tick < game.tick); history.push(snapshot(game));
+  }
+  hud();
+};
+
+$('pause').onclick = () => { paused = !paused; hud(); };
+$('fast').onclick = () => { fast = !fast; hud(); };
+$('rewind').onclick = rewind;
+$('restart').onclick = () => load(game.level);
+$('finish').onclick = finish;
+$('levels').onchange = e => { load(+e.target.value); e.target.blur(); };
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.target.tagName === 'SELECT') return;
+  if (e.code === 'Space') { e.preventDefault(); $('pause').click(); }
+  else if (e.key === 'r') rewind();
+  else if (e.key === 'f') $('fast').click();
+  else if (/^[1-9]$/.test(e.key)) { const k = Object.keys(LEVELS[game.level].skills)[e.key - 1]; if (k) { skill = k; hud(); } }
+});
+
+// Generated music and effects (Web Audio, no files).
+let audio = null, musicTimer = null, beat = 0;
+function tone(freq, length, volume, type = 'sine', when = 0) {
+  const t = audio.currentTime + when, o = audio.createOscillator(), v = audio.createGain();
+  o.type = type; o.frequency.value = freq;
+  v.gain.setValueAtTime(volume, t); v.gain.exponentialRampToValueAtTime(.001, t + length);
+  o.connect(v).connect(audio.destination); o.start(t); o.stop(t + length);
+}
+function chirp(kind) {
+  if (!audio || audio.state !== 'running') return;
+  const f = { saved: 880, lost: 130, skill: 520, frost: 1200, bloom: 660, plank: 300 }[kind];
+  tone(f, .15, .06, 'triangle'); if (kind === 'saved' || kind === 'bloom') tone(f * 1.5, .2, .04, 'triangle', .07);
+}
+$('sound').onclick = () => {
+  if (musicTimer) { clearInterval(musicTimer); musicTimer = null; audio.suspend(); $('sound').textContent = '🔇 Sound off'; return; }
+  try { audio = audio || new AudioContext(); audio.resume(); } catch { return; }
+  $('sound').textContent = '🔊 Sound on';
+  const scale = [220, 261.6, 293.7, 329.6, 392, 440, 523.3];
+  musicTimer = setInterval(() => {
+    const n = beat++;
+    if (n % 8 === 0) tone(scale[[0, 3, 1, 4][(n / 8) % 4]] / 2, 2.4, .07);
+    if (n % 2 === 0 || n % 11 === 0) tone(scale[(n * 5 + Math.floor(n / 16) * 2) % 7], .6, .035, 'triangle');
+  }, 300);
+};
+
+let last = 0, owed = 0;
+function frame(time) {
+  const dt = Math.min(100, time - last); last = time;
+  if (!paused && !done) {
+    owed += dt * TPS * (fast ? 3 : 1) / 1000;
+    while (owed >= 1 && !done) { advance(); owed--; }
+    for (const s of sparks) { s.x += s.vx * dt / 40; s.y += s.vy * dt / 40; s.vy += dt / 700; s.life -= dt / 40; }
+    sparks = sparks.filter(s => s.life > 0);
+  }
+  draw(time);
+  requestAnimationFrame(frame);
+}
+function start(data) {
+  fillLevels();
+  load(data.level || 0);
+  requestAnimationFrame(frame);
+}
+window.claude?.hot?.snapshot?.(() => ({ level: game.level }));
+window.claude?.hot?.ready ? window.claude.hot.ready(start) : start(window.claude?.hot?.data ?? {});
+</script>
+</body>
+</html>
